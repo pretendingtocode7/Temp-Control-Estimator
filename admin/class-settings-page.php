@@ -338,12 +338,12 @@ final class Settings_Page {
 		} else {
 			$count = count( $result );
 			if ( 0 === $count ) {
-				$this->flash( 'error', __( 'Zoho Books Items are reachable, but no active Items have cf_for_estimate checked.', 'tc-estimate' ) );
+				$this->flash( 'error', __( 'Zoho Books Items are reachable, but no active Items have the Package reporting tag set to Package.', 'tc-estimate' ) );
 			} else {
 				$this->flash(
 					'success',
 					sprintf(
-						__( 'Zoho Books Items are reachable. Eligible cf_for_estimate items returned (up to 100): %d.', 'tc-estimate' ),
+						__( 'Zoho Books Items are reachable. Active Package-tagged items returned (up to 100): %d.', 'tc-estimate' ),
 						$count
 					)
 				);

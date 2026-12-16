@@ -26,6 +26,7 @@ use TempControl\Estimate\Audit_Log;
 use TempControl\Estimate\Customer_Search;
 use TempControl\Estimate\Equipment_Catalog;
 use TempControl\Estimate\Estimate_Generator;
+use TempControl\Estimate\Proposal_Choices;
 use TempControl\Estimate\Rate_Limiter;
 use TempControl\Estimate\Security;
 use TempControl\Estimate\Template_CPT;
@@ -35,6 +36,8 @@ use WP_Error;
 use WP_REST_Request;
 
 defined( 'ABSPATH' ) || exit;
+
+require_once dirname( __DIR__ ) . '/includes/class-proposal-choices.php';
 
 final class Generate_Estimate extends Endpoint_Base {
 
@@ -97,6 +100,11 @@ final class Generate_Estimate extends Endpoint_Base {
 			}
 		}
 
+		$body = Proposal_Choices::instance()->normalize( $body );
+		if ( is_wp_error( $body ) ) {
+			return $this->fail( $body );
+		}
+
 		// --- Parse + validate core fields ---
 		$template_id = (int) ( $body['template_id'] ?? 0 );
 		if ( $template_id <= 0 ) {
@@ -124,19 +132,14 @@ final class Generate_Estimate extends Endpoint_Base {
 			return $this->fail( new WP_Error( 'tc_estimate_bad_systems', __( 'systems[] must contain at least one system.', 'tc-estimate' ), array( 'status' => 400 ) ) );
 		}
 
-		$pricing = isset( $body['pricing'] ) && is_array( $body['pricing'] ) ? $body['pricing'] : array();
-		if ( ! isset( $pricing['total'] ) || (float) $pricing['total'] <= 0 ) {
-			return $this->fail( new WP_Error( 'tc_estimate_bad_pricing', __( 'pricing.total must be greater than zero.', 'tc-estimate' ), array( 'status' => 400 ) ) );
-		}
-
 		// --- Hydrate customer (strict: any error is a hard failure for /generate) ---
-		$customer = Customer_Search::instance()->get_account( $account_id );
+		$customer = Customer_Search::instance()->get_account( $account_id, true );
 		if ( is_wp_error( $customer ) ) {
 			return $this->fail( $customer );
 		}
 
 		// --- Hydrate every referenced item. Missing items are a hard error here (unlike /preview). ---
-		$item_ids = $this->collect_item_ids( $systems );
+		$item_ids = Proposal_Choices::instance()->collect_item_ids( $body );
 		if ( empty( $item_ids ) ) {
 			return $this->fail( new WP_Error( 'tc_estimate_no_equipment', __( 'At least one equipment item must be selected.', 'tc-estimate' ), array( 'status' => 400 ) ) );
 		}
@@ -151,6 +154,16 @@ final class Generate_Estimate extends Endpoint_Base {
 				) );
 			}
 			$catalog_by_id[ $id ] = $item;
+		}
+
+		// All offers are validated, but only one choice per system reaches Books/CRM.
+		$body = Proposal_Choices::instance()->project( $body, $catalog_by_id );
+		if ( is_wp_error( $body ) ) {
+			return $this->fail( $body );
+		}
+		$pricing = $body['pricing'];
+		if ( ! isset( $pricing['total'] ) || (float) $pricing['total'] <= 0 ) {
+			return $this->fail( new WP_Error( 'tc_estimate_bad_pricing', __( 'pricing.total must be greater than zero.', 'tc-estimate' ), array( 'status' => 400 ) ) );
 		}
 
 		// --- Build view + render body ---
@@ -188,15 +201,21 @@ final class Generate_Estimate extends Endpoint_Base {
 		$duration_ms = (int) round( ( microtime( true ) - $started_at ) * 1000 );
 
 		if ( is_wp_error( $result ) ) {
-			Audit_Log::instance()->update( $audit_id, array(
+			$changes = array(
 				'status'        => 'error',
 				'error_message' => $result->get_error_message(),
 				'duration_ms'   => $duration_ms,
-			) );
+			);
+			if ( in_array( $result->get_error_code(), array( 'tc_estimate_tax_review', 'tc_estimate_draft_review' ), true ) ) {
+				$changes['zoho_estimate_id'] = $result->get_error_data()['estimate_id'];
+			}
+			Audit_Log::instance()->update( $audit_id, $changes );
 			return $this->fail( $result );
 		}
 
+		$body['_books_totals'] = array( 'subtotal' => $result['subtotal'], 'total' => $result['total'] );
 		Audit_Log::instance()->update( $audit_id, array(
+			'payload'          => wp_json_encode( $body ),
 			'status'           => 'success',
 			'zoho_estimate_id' => $result['estimate_id'],
 			'zoho_deal_id'     => $result['deal_id'],
@@ -222,25 +241,6 @@ final class Generate_Estimate extends Endpoint_Base {
 	}
 
 	/**
-	 * Walk systems and return every unique item_id (string).
-	 * @return string[]
-	 */
-	private function collect_item_ids( array $systems ): array {
-		$ids = array();
-		foreach ( $systems as $sys ) {
-			if ( ! is_array( $sys ) || empty( $sys['equipment'] ) || ! is_array( $sys['equipment'] ) ) {
-				continue;
-			}
-			foreach ( $sys['equipment'] as $slot ) {
-				if ( is_array( $slot ) && ! empty( $slot['item_id'] ) ) {
-					$ids[] = (string) $slot['item_id'];
-				}
-			}
-		}
-		return array_values( array_unique( $ids ) );
-	}
-
-	/**
 	 * Handle idempotency replay.
 	 *   - success row → return cached result.
 	 *   - error row   → return 409 so the client chooses whether to retry with a fresh key.
@@ -255,8 +255,8 @@ final class Generate_Estimate extends Endpoint_Base {
 			$estimate_id = (string) $row['zoho_estimate_id'];
 			$deal_id     = (string) $row['zoho_deal_id'];
 			$payload     = json_decode( (string) ( $row['payload'] ?? '' ), true );
-			$total       = is_array( $payload ) ? (float) ( $payload['pricing']['total'] ?? 0 ) : 0.0;
-			$subtotal    = is_array( $payload ) ? (float) ( $payload['pricing']['subtotal'] ?? 0 ) : 0.0;
+			$total       = is_array( $payload ) ? (float) ( $payload['_books_totals']['total'] ?? $payload['pricing']['total'] ?? 0 ) : 0.0;
+			$subtotal    = is_array( $payload ) ? (float) ( $payload['_books_totals']['subtotal'] ?? $payload['pricing']['subtotal'] ?? 0 ) : 0.0;
 			$dc          = (string) get_option( 'tc_estimate_zoho_dc', 'com' );
 			return $this->ok( array(
 				'estimate_id'        => $estimate_id,
@@ -289,6 +289,9 @@ final class Generate_Estimate extends Endpoint_Base {
 		}
 
 		if ( 'error' === $status ) {
+			if ( ! empty( $row['zoho_estimate_id'] ) ) {
+				return $this->fail( new WP_Error( 'tc_estimate_draft_review', (string) $row['error_message'], array( 'status' => 409 ) ) );
+			}
 			return $this->fail( new WP_Error(
 				'tc_estimate_prior_error',
 				sprintf(

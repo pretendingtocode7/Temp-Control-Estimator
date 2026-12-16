@@ -56,7 +56,7 @@ final class Estimate_Generator {
 			);
 		}
 
-		$books_customer_id = $this->resolve_books_customer_id( $customer, $org_id );
+		$books_customer_id = Books_Customer::resolve( $customer, $org_id );
 		if ( is_wp_error( $books_customer_id ) ) {
 			return $books_customer_id;
 		}
@@ -106,6 +106,11 @@ final class Estimate_Generator {
 	 */
 	private function create_books_draft( array $books ): array|WP_Error {
 		$org_id = (string) ( $books['organization_id'] ?? '' );
+		$exempt = ! empty( $books['installation_tax_exempt'] );
+		$rate_id = $exempt ? Installation_Tax::rate_id( $org_id ) : '';
+		if ( $exempt && '' === $rate_id ) {
+			return new WP_Error( 'tc_estimate_tax_rate_unavailable', __( 'The Tax Exempt rate has not been verified for this Books organization.', 'tc-estimate' ), array( 'status' => 409 ) );
+		}
 		$line_items = array();
 		foreach ( (array) ( $books['line_items'] ?? array() ) as $line ) {
 			if ( ! is_array( $line ) ) {
@@ -121,6 +126,9 @@ final class Estimate_Generator {
 			if ( '' !== $item_id ) {
 				$books_line['item_id'] = $item_id;
 			}
+			if ( $exempt ) {
+				$books_line['tax_id'] = $rate_id;
+			}
 			$line_items[] = $books_line;
 		}
 
@@ -135,6 +143,12 @@ final class Estimate_Generator {
 			'adjustment'             => (float) ( $books['adjustment'] ?? 0 ),
 			'adjustment_description' => (string) ( $books['adjustment_description'] ?? '' ),
 		);
+		$credit = null;
+		if ( '' !== ( $books['credited_to'] ?? '' ) ) {
+			$credit = Commission_Credit::books_field( $org_id, $books['credited_to'] );
+			if ( is_wp_error( $credit ) ) { return $credit; }
+			$body['custom_fields'] = array( $credit );
+		}
 		$billing_address = is_array( $books['billing_address'] ?? null ) ? $books['billing_address'] : array();
 		if ( '' !== trim( (string) ( $billing_address['address'] ?? '' ) ) ) {
 			$body['billing_address'] = $billing_address;
@@ -175,7 +189,34 @@ final class Estimate_Generator {
 			);
 		}
 
+		$tax_ok = ! $exempt || $this->matches_exempt_draft( $estimate, $body, $books, $org_id );
+		$credit_ok = null === $credit || Commission_Credit::matches( $estimate, $credit );
+		if ( ! $tax_ok || ! $credit_ok ) {
+			// Some create responses omit line or tax details. Read back this draft once.
+			$detail = Zoho_API::instance()->get( Zoho_API::SERVICE_BOOKS, '/estimates/' . rawurlencode( $estimate_id ), array( 'organization_id' => $org_id ) );
+			$saved = is_array( $detail ) ? ( $detail['estimate'] ?? array() ) : array();
+			if ( ! is_array( $saved ) || (string) ( $saved['estimate_id'] ?? '' ) !== $estimate_id
+				|| 'draft' !== ( $saved['status'] ?? '' ) || (string) ( $saved['customer_id'] ?? '' ) !== $body['customer_id']
+				|| ( $exempt && ! $this->matches_exempt_draft( $saved, $body, $books, $org_id ) )
+				|| ( null !== $credit && ! Commission_Credit::matches( $saved, $credit ) ) ) {
+				if ( null !== $credit ) {
+					$message = sprintf( __( 'Books created draft %s. Review its commission assignment and pricing in Books before proceeding.', 'tc-estimate' ), $estimate['estimate_number'] ?? $estimate_id );
+					return new WP_Error( 'tc_estimate_draft_review', $message, array( 'status' => 409, 'estimate_id' => $estimate_id ) );
+				}
+				$message = sprintf( __( 'Books created draft %s, but its 0%% Tax Exempt rate could not be confirmed. Review this draft in Books before proceeding.', 'tc-estimate' ), $estimate['estimate_number'] ?? $estimate_id );
+				return new WP_Error( 'tc_estimate_tax_review', $message, array( 'status' => 409, 'estimate_id' => $estimate_id ) );
+			}
+			$estimate = $saved;
+		}
 		return $estimate;
+	}
+
+	private function matches_exempt_draft( array $estimate, array $body, array $books, string $org ): bool {
+		return Installation_Tax::matches( $estimate, $org )
+			&& (string) ( $estimate['customer_id'] ?? '' ) === $body['customer_id']
+			&& count( $estimate['line_items'] ) === count( $body['line_items'] )
+			&& is_numeric( $estimate['total'] ?? null )
+			&& round( (float) $estimate['total'], 2 ) === round( (float) $books['total'], 2 );
 	}
 
 	/**
@@ -234,7 +275,7 @@ final class Estimate_Generator {
 	 */
 	public function build_books_preview( array $view, array $customer, array $template_meta ): array {
 		$line_items  = array();
-		$known_slots = array( 'furnace', 'condenser', 'coil', 'air_handler', 'thermostat', 'humidifier', 'uv_purifier', 'water_heater', 'filter', 'part', 'permit' );
+		$known_slots = array( 'package', 'furnace', 'condenser', 'coil', 'air_handler', 'thermostat', 'humidifier', 'uv_purifier', 'water_heater', 'filter', 'part', 'permit' );
 
 		foreach ( (array) ( $view['systems'] ?? array() ) as $sys ) {
 			if ( ! is_array( $sys ) ) {
@@ -269,12 +310,53 @@ final class Estimate_Generator {
 				);
 			}
 		}
+		foreach ( $this->proposal_addon_lines( $view ) as $addon ) {
+			$line_items[] = array(
+				'key' => $addon['edit_key'], 'item_id' => $addon['item_id'], 'name' => $addon['name'],
+				'description' => $addon['description'], 'rate' => 0.0,
+			);
+		}
 
 		return array(
 			'line_items' => $line_items,
 			'notes'      => $this->books_notes( $customer, $view, $template_meta ),
 			'terms'      => $this->books_terms( $view ),
 		);
+	}
+
+	/** Add-ons are proposal-wide, canonical zero-price Books lines, not HVAC units. */
+	private function proposal_addon_lines( array $view ): array {
+		$names = array( 'maintenance' => 'New Residential System Maintenance Agreement', 'permits' => 'Permits & Inspections' );
+		$lines = array();
+		foreach ( $names as $key => $name ) {
+			$record = $view['proposal_addons'][ $key ] ?? null;
+			if ( ! is_array( $record ) || true !== ( $record['available'] ?? null ) || ( $record['name'] ?? null ) !== $name ||
+				! is_string( $record['item_id'] ?? null ) || 1 !== preg_match( '/^[0-9]{10,20}$/', $record['item_id'] ) ||
+				! is_numeric( $record['rate'] ?? null ) || 0.0 !== (float) $record['rate'] || (int) ( $record['quantity'] ?? 0 ) !== 1 ) {
+				continue;
+			}
+			$lines[] = array( 'item_id' => $record['item_id'], 'name' => $name,
+				'description' => $this->proposal_addon_description( $key ), 'rate' => 0.0, 'quantity' => 1,
+				'slot' => 'proposal_' . $key, 'system_num' => 0, 'edit_key' => 'proposal_' . $key . '_0' );
+		}
+		return $lines;
+	}
+
+	private function proposal_addon_description( string $key ): string {
+		return 'maintenance' === $key ? 'Renews at $349 for one unit.' : implode( "\n\n", array(
+			'Permit fees are not included in the project total.',
+			'Temp Control will prepare and complete all required permit paperwork and submit the necessary documentation to the local township on the homeowner’s behalf.',
+			'All work will be performed in accordance with local building codes and manufacturer specifications. Permit payment, pickup and scheduling of Inspections are the responsibility of the homeowner.',
+		) );
+	}
+
+	private function proposal_addon_html( array $view ): string {
+		$parts = array();
+		foreach ( $this->proposal_addon_lines( $view ) as $addon ) {
+			$parts[] = '<p><strong>' . esc_html( $addon['name'] ) . ' — $0.00</strong></p>';
+			$parts[] = '<p>' . nl2br( esc_html( $addon['description'] ) ) . '</p>';
+		}
+		return implode( "\n", $parts );
 	}
 
 	/**
@@ -292,7 +374,7 @@ final class Estimate_Generator {
 
 		$line_items = array();
 		$quoted_equipment_rows = array();
-		$known_slots = array( 'furnace', 'condenser', 'coil', 'air_handler', 'thermostat', 'humidifier', 'uv_purifier', 'water_heater', 'filter', 'part', 'permit' );
+		$known_slots = array( 'package', 'furnace', 'condenser', 'coil', 'air_handler', 'thermostat', 'humidifier', 'uv_purifier', 'water_heater', 'filter', 'part', 'permit' );
 
 		foreach ( $view['systems'] as $sys ) {
 			$system_num   = (int) ( $sys['system_number'] ?? 0 );
@@ -363,6 +445,11 @@ final class Estimate_Generator {
 				'edit_key'    => (string) ( $row['Edit_Key'] ?? '' ),
 			);
 		}
+		// Alternatives live only in proposal_systems. These two proposal-level
+		// services are appended once and never become CRM equipment rows.
+		foreach ( $this->proposal_addon_lines( $view ) as $addon ) {
+			$line_items[] = $addon;
+		}
 
 		$books_edits = isset( $payload['books_edits'] ) && is_array( $payload['books_edits'] ) ? $payload['books_edits'] : array();
 		$description_overrides = array();
@@ -404,6 +491,8 @@ final class Estimate_Generator {
 			),
 			'books' => array(
 				'organization_id'  => $org_id,
+				'credited_to' => $payload['options']['credited_to'] ?? '',
+				'installation_tax_exempt' => true === ( $payload['options']['installation_tax_exempt'] ?? false ),
 				'customer_id'      => (string) ( $customer['books_contact_id'] ?? '' ),
 				'customer_name'    => (string) ( $customer['name'] ?? '' ),
 				'customer_email'   => (string) ( $customer['email'] ?? '' ),
@@ -522,11 +611,14 @@ final class Estimate_Generator {
 			$parts[] = sprintf( '<p>%s</p>', nl2br( esc_html( $special_notes ) ) );
 		}
 
-		$parts[] = '<p><strong>Additional Notes</strong></p>';
-		$parts[] = '<ul>';
-		$parts[] = '<li>Permit fees are not included unless specifically listed on the estimate.</li>';
-		$parts[] = '<li>Temp Control will provide necessary permit paperwork.</li>';
-		$parts[] = '</ul>';
+		$parts[] = $this->proposal_addon_html( $view );
+		if ( ! isset( $view['proposal_addons']['permits'] ) ) {
+			$parts[] = '<p><strong>Additional Notes</strong></p>';
+			$parts[] = '<ul>';
+			$parts[] = '<li>Permit fees are not included unless specifically listed on the estimate.</li>';
+			$parts[] = '<li>Temp Control will provide necessary permit paperwork.</li>';
+			$parts[] = '</ul>';
+		}
 
 		return implode( "\n", array_filter( $parts ) );
 	}
@@ -585,6 +677,14 @@ final class Estimate_Generator {
 		if ( '' === $brand_model ) {
 			$brand_model = trim( (string) ( $row['Name'] ?? '' ) );
 		}
+		// A composite's name identifies the quoted package more precisely than its
+		// brand/model. Keep that identity in the Annexure as well as the priced row.
+		$package_name = 'package' === ( $row['Slot'] ?? '' ) ? trim( (string) ( $row['Name'] ?? '' ) ) : '';
+		if ( '' !== $package_name ) {
+			$brand_model = '' !== $brand_model && false === stripos( $package_name, $brand_model )
+				? $package_name . ' — ' . $brand_model
+				: $package_name;
+		}
 
 		$lines = array();
 		$lines[] = '' !== $brand_model ? sprintf( '%s', $slot ) : $slot;
@@ -608,7 +708,7 @@ final class Estimate_Generator {
 		}
 
 		$description = trim( (string) ( $row['Short_Description'] ?? '' ) );
-		if ( '' !== $description && $description !== $brand_model ) {
+		if ( '' !== $description && $description !== $brand_model && ( '' === $package_name || $description !== $package_name ) ) {
 			$lines[] = sprintf( '* %s', $description );
 		}
 
@@ -649,6 +749,9 @@ final class Estimate_Generator {
 				$terms[] = (string) $note['text'];
 			}
 		}
+		foreach ( $this->proposal_addon_lines( $view ) as $addon ) {
+			$terms[] = $addon['name'] . ' — $0.00' . "\n" . $addon['description'];
+		}
 		return implode( "\n", $terms );
 	}
 
@@ -682,6 +785,10 @@ final class Estimate_Generator {
 		if ( count( $quoted_equipment_rows ) > 8 ) {
 			$lines[] = sprintf( '+%d additional item(s)', count( $quoted_equipment_rows ) - 8 );
 		}
+		foreach ( $this->proposal_addon_lines( $view ) as $addon ) {
+			$lines[] = $addon['name'] . ' — $0.00';
+			$lines[] = $addon['description'];
+		}
 		$lines[] = '';
 		$lines[] = 'Please use the Zoho Books review link in this email to approve the estimate when you are ready.';
 		$lines[] = '';
@@ -704,98 +811,6 @@ final class Estimate_Generator {
 	private function crm_deal_url( string $deal_id ): string {
 		$dc = (string) get_option( 'tc_estimate_zoho_dc', 'com' );
 		return sprintf( 'https://crm.zoho.%s/crm/tab/Potentials/%s', $dc, rawurlencode( $deal_id ) );
-	}
-
-	private function resolve_books_customer_id( array $customer, string $org_id ): string|WP_Error {
-		$email = strtolower( trim( (string) ( $customer['email'] ?? '' ) ) );
-		if ( '' === $email || ! is_email( $email ) ) {
-			return new WP_Error(
-				'tc_estimate_books_customer_no_email',
-				__( 'The selected CRM account does not have a valid email address to match a Zoho Books customer.', 'tc-estimate' ),
-				array( 'status' => 400 )
-			);
-		}
-
-		return Zoho_Cache::instance()->remember(
-			'books_customer_email_' . md5( $org_id . '|' . $email ),
-			TC_ESTIMATE_CACHE_TTL_CUSTOMER,
-			function () use ( $email, $org_id ) {
-				$queries = array(
-					array(
-						'organization_id' => $org_id,
-						'contact_type'    => 'customer',
-						'email'           => $email,
-						'per_page'        => 10,
-					),
-					array(
-						'organization_id' => $org_id,
-						'contact_type'    => 'customer',
-						'search_text'     => $email,
-						'per_page'        => 25,
-					),
-				);
-
-				$last_error = null;
-				foreach ( $queries as $query ) {
-					$response = Zoho_API::instance()->get(
-						Zoho_API::SERVICE_BOOKS,
-						'/contacts',
-						$query
-					);
-					if ( is_wp_error( $response ) ) {
-						$last_error = $response;
-						continue;
-					}
-
-					$contacts = isset( $response['contacts'] ) && is_array( $response['contacts'] ) ? $response['contacts'] : array();
-					foreach ( $contacts as $contact ) {
-						if ( ! is_array( $contact ) || empty( $contact['contact_id'] ) ) {
-							continue;
-						}
-						if ( $this->books_contact_has_email( $contact, $email ) ) {
-							return (string) $contact['contact_id'];
-						}
-					}
-				}
-
-				if ( is_wp_error( $last_error ) ) {
-					return $last_error;
-				}
-
-				return new WP_Error(
-					'tc_estimate_books_customer_not_found',
-					sprintf(
-						/* translators: %s: customer email address */
-						__( 'No active Zoho Books customer was found with email %s.', 'tc-estimate' ),
-						$email
-					),
-					array( 'status' => 400 )
-				);
-			}
-		);
-	}
-
-	private function books_contact_has_email( array $contact, string $email ): bool {
-		$candidates = array(
-			$contact['email'] ?? '',
-			$contact['primary_contact_email'] ?? '',
-		);
-
-		if ( isset( $contact['contact_persons'] ) && is_array( $contact['contact_persons'] ) ) {
-			foreach ( $contact['contact_persons'] as $person ) {
-				if ( is_array( $person ) ) {
-					$candidates[] = $person['email'] ?? '';
-				}
-			}
-		}
-
-		foreach ( $candidates as $candidate ) {
-			if ( strtolower( trim( (string) $candidate ) ) === $email ) {
-				return true;
-			}
-		}
-
-		return false;
 	}
 
 }

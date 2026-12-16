@@ -1,0 +1,11 @@
+{
+  "release_version": "0.4.22",
+  "base_plugin_version": "0.4.21",
+  "base_archive": "temp-control-estimate-builder-v0.4.21.zip",
+  "base_archive_sha256": "bbdf0012a6474688608115558b1d2736b6f5ee16e4529331cae75369470dbaf1",
+  "changed_files_sha256": {
+    "includes/class-commission-credit.php": "3cb82919ac1205c81a034b1615ace07709d25abadee25ea576530f14d45f0f1c",
+    "readme.txt": "ee7e6c0b4f97e24e05b815676930fe993507adead08bd2e4144a86b1af094584",
+    "temp-control-estimate-builder.php": "2c68f6d92da99289c594497a9313c08381c6710f6880109dbebaaf6c080592be"
+  }
+}

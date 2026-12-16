@@ -43,6 +43,7 @@ final class Plugin {
 		$files = array(
 			// Core infrastructure.
 			'includes/class-capabilities.php',
+			'includes/class-staff-sign-in.php',
 			'includes/class-security.php',
 			'includes/class-zoho-cache.php',
 			'includes/class-zoho-api.php',
@@ -54,8 +55,13 @@ final class Plugin {
 			'includes/class-template-meta.php',
 			'includes/class-equipment-catalog.php',
 			'includes/class-customer-search.php',
+			'includes/class-books-customer.php',
 			'includes/class-token-renderer.php',
+			'includes/class-commission-credit.php',
+			'includes/class-installation-tax.php',
 			'includes/class-estimate-generator.php',
+			'includes/class-proposal-choices.php',
+			'includes/class-customer-choices.php',
 
 			// REST.
 			'includes/class-rest-controller.php',
@@ -63,11 +69,13 @@ final class Plugin {
 			'endpoints/class-search-customers.php',
 			'endpoints/class-search-equipment.php',
 			'endpoints/class-get-templates.php',
+			'endpoints/class-commission-recipients.php',
 			'endpoints/class-preview-estimate.php',
 			'endpoints/class-deluge-payload.php',
 			'endpoints/class-generate-estimate.php',
 			'endpoints/class-update-estimate.php',
 			'endpoints/class-send-estimate.php',
+			'endpoints/class-customer-choices.php',
 			'endpoints/class-acceptance-webhook.php',
 
 			// Admin.
@@ -79,6 +87,7 @@ final class Plugin {
 			// Public.
 			'public/class-shortcode.php',
 			'public/class-enqueue.php',
+			'public/class-customer-choice-page.php',
 		);
 
 		foreach ( $files as $rel ) {
@@ -144,9 +153,12 @@ final class Plugin {
 			Admin\Audit_Viewer::instance()->register();
 		}
 
+		Staff_Sign_In::register();
+
 		// Public shortcode + enqueue.
 		PublicSite\Shortcode::instance()->register();
 		PublicSite\Enqueue::instance()->register();
+		PublicSite\Customer_Choice_Page::instance()->register();
 
 		// Self-heal roles, caps, and schema on version change. Handles the case where
 		// the plugin was overwritten without reactivation (common deployment flow), or

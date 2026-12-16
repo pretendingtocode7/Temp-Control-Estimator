@@ -15,6 +15,8 @@ namespace TempControl\Estimate\Endpoints;
 
 use TempControl\Estimate\Audit_Log;
 use TempControl\Estimate\Customer_Search;
+use TempControl\Estimate\Customer_Choices;
+use TempControl\Estimate\Installation_Tax;
 use TempControl\Estimate\Rate_Limiter;
 use TempControl\Estimate\Security;
 use TempControl\Estimate\Zoho_API;
@@ -166,7 +168,9 @@ final class Send_Estimate extends Endpoint_Base {
 			) );
 		}
 
+		$source = json_decode( (string) ( $generate['payload'] ?? '' ), true );
 		$job = array(
+			'installation_tax_exempt' => true === ( $source['options']['installation_tax_exempt'] ?? false ),
 			'job_id'          => $job_id,
 			'status'          => 'queued',
 			'user_id'         => $user_id,
@@ -321,7 +325,22 @@ final class Send_Estimate extends Endpoint_Base {
 		}
 
 		$estimate_data = isset( $estimate['estimate'] ) && is_array( $estimate['estimate'] ) ? $estimate['estimate'] : array();
-		$review_url    = $this->customer_review_url( $estimate_data );
+		if ( ! empty( $job['installation_tax_exempt'] ) && ! Installation_Tax::matches( $estimate_data, $org_id ) ) {
+			$this->fail_job( $job, new WP_Error( 'tc_estimate_tax_review', __( 'The sales tax on this Books estimate differs from the tax-exempt proposal. Review the draft before sending.', 'tc-estimate' ) ) );
+			return;
+		}
+		// The scoped choice link updates this existing estimate; it never accepts it.
+		$choice_link = Customer_Choices::instance()->link_for_estimate( $estimate_id, (int) ( $job['user_id'] ?? 0 ) );
+		if ( is_wp_error( $choice_link ) ) {
+			$this->fail_job( $job, $choice_link );
+			return;
+		}
+		$has_choices = true === ( $choice_link['available'] ?? false );
+		$review_url = $has_choices ? (string) ( $choice_link['url'] ?? '' ) : $this->customer_review_url( $estimate_data );
+		if ( $has_choices && '' === $review_url ) {
+			$this->fail_job( $job, new WP_Error( 'tc_estimate_choice_link_missing', __( 'The customer package-selection link is unavailable. No email was sent.', 'tc-estimate' ) ) );
+			return;
+		}
 		$subject       = sanitize_text_field( sprintf(
 			__( 'Your Temp Control Estimate%s', 'tc-estimate' ),
 			! empty( $estimate_data['estimate_number'] ) ? ' #' . (string) $estimate_data['estimate_number'] : ''
@@ -329,7 +348,8 @@ final class Send_Estimate extends Endpoint_Base {
 		$body          = $this->branded_email_body(
 			(string) ( $customer['name'] ?? '' ),
 			$review_url,
-			(string) ( $job['proposal_html'] ?? '' )
+			(string) ( $job['proposal_html'] ?? '' ),
+			$has_choices
 		);
 		$headers       = array(
 			'Content-Type: text/html; charset=UTF-8',
@@ -371,20 +391,24 @@ final class Send_Estimate extends Endpoint_Base {
 		return '';
 	}
 
-	private function branded_email_body( string $customer_name, string $review_url, string $proposal_html ): string {
+	private function branded_email_body( string $customer_name, string $review_url, string $proposal_html, bool $has_choices = false ): string {
 		$name       = '' !== trim( $customer_name ) ? esc_html( $customer_name ) : __( 'Customer', 'tc-estimate' );
+		$button_label = $has_choices ? __( 'Choose packages and update estimate', 'tc-estimate' ) : __( 'Review and approve estimate', 'tc-estimate' );
 		$button     = '' !== $review_url
-			? '<p style="margin:28px 0 10px"><a href="' . esc_url( $review_url ) . '" style="display:inline-block;background:#e85d04;color:#fff;text-decoration:none;font-weight:700;padding:14px 24px;border-radius:5px">Review and approve estimate</a></p>'
+			? '<p style="margin:28px 0 10px"><a href="' . esc_url( $review_url ) . '" style="display:inline-block;background:#e85d04;color:#fff;text-decoration:none;font-weight:700;padding:14px 24px;border-radius:5px">' . esc_html( $button_label ) . '</a></p>'
 				. '<p style="font-size:13px;color:#5b6570;margin:0 0 28px">If the button does not open, copy this link into your browser:<br><a href="' . esc_url( $review_url ) . '" style="color:#17324d;word-break:break-all">' . esc_html( $review_url ) . '</a></p>'
 			: '';
 		$proposal   = '' !== trim( $proposal_html )
 			? '<div style="margin:26px 0;border-top:1px solid #d9dee3;padding-top:26px">' . wp_kses_post( $proposal_html ) . '</div>'
 			: '';
+		$introduction = $has_choices
+			? '<p>Your package options are included below and attached as a comparison proposal. Choose one package for each system using the button below. Your existing estimate in Zoho Books will be updated so you can review and approve the final selection there. The attached comparison stays as originally prepared; the updated Books estimate contains your final choices.</p>'
+			: '<p>Your Temp Control estimate is included below and attached as a PDF for downloading or printing. Please review the proposal and contact us with any questions.</p>';
 
 		return '<!doctype html><html><body style="margin:0;background:#f3f4f6;font-family:Arial,Helvetica,sans-serif;color:#1f2933">'
 			. '<div style="max-width:640px;margin:0 auto;padding:24px"><div style="background:#17324d;padding:24px 30px;color:#fff;font-size:25px;font-weight:700">Temp Control Heating &amp; Air Conditioning</div>'
 			. '<div style="background:#fff;padding:32px 30px;border:1px solid #e5e7eb"><p style="font-size:18px;margin-top:0">Hello ' . $name . ',</p>'
-			. '<p>Your Temp Control estimate is included below and attached as a PDF for downloading or printing. Please review the proposal and contact us with any questions.</p>'
+			. $introduction
 			. $button
 			. $proposal
 			. '<p style="margin-bottom:0">Thank you,<br><strong>Temp Control Heating &amp; Air Conditioning</strong></p></div>'

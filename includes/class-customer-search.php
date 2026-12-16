@@ -70,31 +70,29 @@ final class Customer_Search {
 	 *
 	 * @return array<string,mixed>|WP_Error
 	 */
-	public function get_account( string $account_id ): array|WP_Error {
+	public function get_account( string $account_id, bool $fresh = false ): array|WP_Error {
 		$account_id = Security::instance()->sanitize_zoho_id( $account_id );
 		if ( '' === $account_id ) {
 			return new WP_Error( 'tc_estimate_bad_id', __( 'Invalid account ID.', 'tc-estimate' ), array( 'status' => 400 ) );
 		}
 
-		return Zoho_Cache::instance()->remember(
-			'account_' . $account_id,
-			TC_ESTIMATE_CACHE_TTL_CUSTOMER,
-			function () use ( $account_id ) {
-				$response = Zoho_API::instance()->get( Zoho_API::SERVICE_CRM, '/Accounts/' . $account_id );
-				if ( is_wp_error( $response ) ) {
-					return $response;
-				}
-				$rows = $response['data'] ?? array();
-				if ( empty( $rows ) || ! is_array( $rows[0] ) ) {
-					return new WP_Error( 'tc_estimate_not_found', __( 'Account not found.', 'tc-estimate' ), array( 'status' => 404 ) );
-				}
-				$account = $this->normalize( $rows[0] );
-				if ( '' === trim( (string) ( $account['email'] ?? '' ) ) ) {
-					$account = $this->hydrate_account_contact_email( $account, $account_id );
-				}
-				return $account;
+		$fetch = function () use ( $account_id ) {
+			$response = Zoho_API::instance()->get( Zoho_API::SERVICE_CRM, '/Accounts/' . $account_id );
+			if ( is_wp_error( $response ) ) {
+				return $response;
 			}
-		);
+			$rows = $response['data'] ?? array();
+			if ( ! is_array( $rows[0] ?? null ) || $account_id !== (string) ( $rows[0]['id'] ?? '' ) ) {
+				return new WP_Error( 'tc_estimate_not_found', __( 'Account not found.', 'tc-estimate' ), array( 'status' => 404 ) );
+			}
+			$account = $this->normalize( $rows[0] );
+			$account['crm_customer_number'] = (string) ( $rows[0]['Customer_Number'] ?? '' );
+			if ( '' === trim( (string) ( $account['email'] ?? '' ) ) ) {
+				$account = $this->hydrate_account_contact_email( $account, $account_id );
+			}
+			return $account;
+		};
+		return $fresh ? $fetch() : Zoho_Cache::instance()->remember( 'account_' . $account_id, TC_ESTIMATE_CACHE_TTL_CUSTOMER, $fetch );
 	}
 
 	private function normalize( array $row ): array {

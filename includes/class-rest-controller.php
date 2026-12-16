@@ -33,11 +33,13 @@ final class Rest_Controller {
 		Endpoints\Search_Customers::instance()->register();
 		Endpoints\Search_Equipment::instance()->register();
 		Endpoints\Get_Templates::instance()->register();
+		( new Endpoints\Commission_Recipients() )->register();
 		Endpoints\Preview_Estimate::instance()->register();
 		Endpoints\Deluge_Payload::instance()->register();
 		Endpoints\Generate_Estimate::instance()->register();
 		Endpoints\Update_Estimate::instance()->register();
 		Endpoints\Send_Estimate::instance()->register();
+		Endpoints\Customer_Choices_Endpoint::instance()->register();
 		Endpoints\Acceptance_Webhook::instance()->register();
 	}
 

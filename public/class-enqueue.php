@@ -1,10 +1,9 @@
 <?php
 /**
- * Enqueues the React bundle + CSS on pages containing the shortcode, and serves the
- * service-worker.js file with the Service-Worker-Allowed header so it can claim a root scope.
- *
- * Only fires on singular pages that contain the [tc_estimate_builder] shortcode, so the
- * bundle is not loaded globally across the site.
+ * Deployment override reconstructed from the saved v0.4.8 enqueue class.
+ * Serves only this plugin's fixed worker through WordPress, where response
+ * headers can be set even when the host serves plugin assets directly.
+ * The original runtime/reference file remains unchanged.
  *
  * @package TempControlEstimateBuilder
  */
@@ -29,10 +28,7 @@ final class Enqueue {
 	public function register(): void {
 		add_action( 'wp_enqueue_scripts', array( $this, 'maybe_enqueue' ) );
 		add_filter( 'script_loader_tag', array( $this, 'tag_bundle_script' ), 10, 2 );
-		// The service worker file is served directly by WordPress when requested. To let
-		// it claim a scope above its own directory, we add Service-Worker-Allowed: / on
-		// that specific request.
-		add_action( 'init', array( $this, 'maybe_serve_sw_headers' ) );
+		add_action( 'init', array( $this, 'maybe_serve_service_worker' ), 0 );
 	}
 
 	public function maybe_enqueue(): void {
@@ -66,43 +62,96 @@ final class Enqueue {
 		}
 	}
 
-	/**
-	 * Mark the bundle so the SW registration helper can locate it and derive the
-	 * service-worker.js URL without hard-coding paths.
-	 *
-	 * @param string $tag    Generated HTML for the script tag.
-	 * @param string $handle Script handle.
-	 */
+	/** Add the fixed versioned worker URL and the current shortcode page's scope. */
 	public function tag_bundle_script( string $tag, string $handle ): string {
 		if ( 'tc-estimate-builder' !== $handle ) {
 			return $tag;
 		}
-
-		return (string) preg_replace( '/^<script\b/', '<script data-tc-estimate-bundle', $tag, 1 );
+		$url = add_query_arg(
+			array( 'tc_estimate_sw' => '1', 'ver' => TC_ESTIMATE_VERSION ),
+			home_url( '/' )
+		);
+		$attributes = ' data-tc-estimate-bundle data-tc-estimate-worker-url="' . esc_attr( $url ) .
+			'" data-tc-estimate-worker-scope="' . esc_attr( $this->registration_scope() ) . '"';
+		// A callback avoids interpreting dollar signs in URL paths as backreferences.
+		return (string) preg_replace_callback(
+			'/^<script\b/',
+			static fn (): string => '<script' . $attributes,
+			$tag,
+			1
+		);
 	}
 
 	/**
-	 * If the current request is for our service-worker.js file, emit the
-	 * Service-Worker-Allowed header so the browser will accept a root scope.
+	 * Build a response without emitting or exiting, so the complete route contract
+	 * can be tested without WordPress or a real HTTP server. Query values never
+	 * select a filesystem path; even an old version query serves the current file.
 	 *
-	 * This runs early on `init` so headers are sent before output.
+	 * @return array{status:int,headers:array<string,string>,body:string}|null
 	 */
-	public function maybe_serve_sw_headers(): void {
-		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? (string) $_SERVER['REQUEST_URI'] : '';
-		if ( '' === $request_uri ) {
+	public function service_worker_response(): ?array {
+		if ( ! isset( $_GET['tc_estimate_sw'] ) || ! is_string( $_GET['tc_estimate_sw'] ) || '1' !== $_GET['tc_estimate_sw'] ) {
+			return null;
+		}
+		$uri = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? $_SERVER['REQUEST_URI'] : '';
+		if ( $this->home_scope() !== wp_parse_url( $uri, PHP_URL_PATH ) ) {
+			return null;
+		}
+
+		$headers = array(
+			'Content-Type'           => 'application/javascript; charset=UTF-8',
+			'Cache-Control'          => 'no-store, no-cache, must-revalidate, max-age=0',
+			'Pragma'                 => 'no-cache',
+			'Expires'                => 'Wed, 11 Jan 1984 05:00:00 GMT',
+			'X-Content-Type-Options'  => 'nosniff',
+			'Service-Worker-Allowed'  => $this->home_scope(),
+		);
+		$method = isset( $_SERVER['REQUEST_METHOD'] ) && is_string( $_SERVER['REQUEST_METHOD'] ) ? $_SERVER['REQUEST_METHOD'] : '';
+		if ( ! in_array( $method, array( 'GET', 'HEAD' ), true ) ) {
+			$headers['Allow'] = 'GET, HEAD';
+			return array( 'status' => 405, 'headers' => $headers, 'body' => '/* Method not allowed. */' );
+		}
+
+		$path = TC_ESTIMATE_PLUGIN_DIR . 'app/dist/service-worker.js';
+		$body = is_file( $path ) && is_readable( $path ) ? @file_get_contents( $path ) : false;
+		$status = false === $body ? 503 : 200;
+		if ( false === $body ) {
+			$body = '/* Estimate Builder service worker is unavailable. */';
+		}
+		return array( 'status' => $status, 'headers' => $headers, 'body' => 'HEAD' === $method ? '' : $body );
+	}
+
+	/** Serve the dedicated public worker response before template output. */
+	public function maybe_serve_service_worker(): void {
+		$response = $this->service_worker_response();
+		if ( null === $response ) {
 			return;
 		}
-		// Match /wp-content/plugins/temp-control-estimate-builder/app/dist/service-worker.js
-		// regardless of query string or multisite prefix.
-		if ( false === strpos( $request_uri, '/app/dist/service-worker.js' ) ) {
-			return;
+		if ( ! defined( 'DONOTCACHEPAGE' ) ) {
+			define( 'DONOTCACHEPAGE', true );
 		}
-		if ( false === strpos( $request_uri, 'temp-control-estimate-builder' ) ) {
-			return;
+		status_header( $response['status'] );
+		foreach ( $response['headers'] as $name => $value ) {
+			header( $name . ': ' . $value, true );
 		}
-		// Only GETs of the file itself.
-		if ( ! headers_sent() ) {
-			header( 'Service-Worker-Allowed: /' );
+		echo $response['body']; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- fixed public JavaScript file.
+		exit;
+	}
+
+	/** Maximum scope allowed by the dedicated endpoint, including subdirectory sites. */
+	private function home_scope(): string {
+		$path = wp_parse_url( home_url( '/' ), PHP_URL_PATH );
+		return is_string( $path ) && '' !== $path ? rtrim( $path, '/' ) . '/' : '/';
+	}
+
+	/** Scope clients to this shortcode page rather than unrelated pages on the site. */
+	private function registration_scope(): string {
+		$home = $this->home_scope();
+		$permalink = get_permalink();
+		$path = is_string( $permalink ) ? wp_parse_url( $permalink, PHP_URL_PATH ) : null;
+		if ( ! is_string( $path ) || '' === $path || ! str_starts_with( $path, $home ) ) {
+			return $home;
 		}
+		return rtrim( $path, '/' ) . '/';
 	}
 }

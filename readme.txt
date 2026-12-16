@@ -4,7 +4,7 @@ Tags: hvac, estimates, zoho, crm, field-service
 Requires at least: 6.4
 Tested up to: 6.5
 Requires PHP: 8.1
-Stable tag: 0.4.8
+Stable tag: 0.4.22
 License: Proprietary
 
 Mobile-first estimate builder for Temp Control HVAC field techs. Generates Books estimates + CRM Deals from Zoho catalog data.
@@ -53,7 +53,7 @@ A WordPress plugin that gives Temp Control field techs a mobile-first estimate b
 
 = What Zoho scopes does the refresh token need? =
 
-ZohoCRM.modules.ALL and ZohoBooks.fullaccess.all.
+ZohoCRM.modules.ALL and ZohoBooks.fullaccess.all. The commission dropdown also uses ZohoCRM.users.READ.
 
 = Where is the refresh token stored? =
 
@@ -72,6 +72,18 @@ The plugin deletes the new Books draft through the Books API and returns the ori
 The React shell, previously-viewed equipment lists, and template lists. Customer search, preview, and generate all require a connection — those are the calls that need fresh Zoho state or can't be safely replayed from a cache.
 
 == Changelog ==
+
+= 0.4.22 =
+* Exclude Jessica Levin and Shai Lalush from Credited To. The builder checks both CRM user IDs when listing staff and before creating a Books draft.
+
+= 0.4.21 =
+* Pricing now includes an optional staff-only Credited To selection from active CRM users, excluding Shai. Books stores the verified recipient on the new estimate.
+
+= 0.4.20 =
+* New estimates default to a tax-exempt installation. The Pricing checkbox controls the Books line tax rate and the tax wording on the proposal. Customer equipment selections preserve the verified 0% rate.
+
+= 0.4.19 =
+* Verify a directly linked Books customer during review and again before draft creation. Explain incomplete customer lookups in the builder.
 
 = 0.4.8 =
 * Automatically uses one proposal layout instead of asking technicians to choose a template.

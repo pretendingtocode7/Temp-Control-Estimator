@@ -35,6 +35,7 @@ final class Capabilities {
 	 * Idempotent — safe to call on every activation.
 	 */
 	public function install_roles_and_caps(): void {
+		Staff_Sign_In::install_role();
 		// Add cap to Administrator (and anyone with manage_options).
 		$admin = get_role( 'administrator' );
 		if ( $admin && ! $admin->has_cap( self::CAP ) ) {
@@ -63,13 +64,16 @@ final class Capabilities {
 	 * Checks whether the current user can use the builder.
 	 */
 	public function current_user_can_use(): bool {
-		return current_user_can( self::CAP ) || current_user_can( 'manage_options' );
+		$user = wp_get_current_user();
+		return Staff_Sign_In::operator_role( $user )
+			? Staff_Sign_In::enrolled_operator( $user )
+			: current_user_can( self::CAP ) || current_user_can( 'manage_options' );
 	}
 
 	/**
 	 * Admin-only check for settings / audit-log-retry endpoints.
 	 */
 	public function current_user_can_admin(): bool {
-		return current_user_can( 'manage_options' ) || current_user_can( self::CAP );
+		return ! Staff_Sign_In::operator_role( wp_get_current_user() ) && ( current_user_can( 'manage_options' ) || current_user_can( self::CAP ) );
 	}
 }

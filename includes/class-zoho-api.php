@@ -144,6 +144,11 @@ final class Zoho_API {
 		return $this->request( 'PUT', $service, $path, array(), $body );
 	}
 
+	/** Quote choices reconcile uncertain writes by GET instead of replaying them. */
+	public function put_once( string $service, string $path, array $body ): array|WP_Error {
+		return $this->request( 'PUT', $service, $path, array(), $body, 'json', array(), false );
+	}
+
 	public function delete( string $service, string $path, array $query = array() ): array|WP_Error {
 		return $this->request( 'DELETE', $service, $path, $query, null );
 	}

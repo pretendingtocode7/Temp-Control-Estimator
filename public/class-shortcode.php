@@ -17,6 +17,7 @@ declare( strict_types=1 );
 namespace TempControl\Estimate\PublicSite;
 
 use TempControl\Estimate\Capabilities;
+use TempControl\Estimate\Staff_Sign_In;
 use TempControl\Estimate\Admin\Settings_Page;
 
 defined( 'ABSPATH' ) || exit;
@@ -91,10 +92,11 @@ final class Shortcode {
 		}
 
 		if ( ! is_user_logged_in() ) {
-			return sprintf(
+			$form = Staff_Sign_In::form();
+			return $form . sprintf(
 				'<p style="padding:20px;background:#f6f7f7;border-left:4px solid #214c7a;"><a href="%s">%s</a></p>',
 				esc_url( wp_login_url( get_permalink() ) ),
-				esc_html__( 'Please log in to use the Estimate Builder.', 'tc-estimate' )
+				'' === $form ? esc_html__( 'Please log in to use the Estimate Builder.', 'tc-estimate' ) : esc_html__( 'WordPress administrator sign-in', 'tc-estimate' )
 			);
 		}
 
@@ -121,6 +123,9 @@ final class Shortcode {
 
 		ob_start();
 		?>
+		<?php if ( Staff_Sign_In::operator_role( wp_get_current_user() ) ) : ?>
+			<p class="tc-staff-session"><a href="<?php echo esc_url( wp_logout_url( get_permalink() ) ); ?>"><?php esc_html_e( 'Sign out of Estimate Builder', 'tc-estimate' ); ?></a></p>
+		<?php endif; ?>
 		<div
 			id="tc-estimate-builder-root"
 			data-boot="<?php echo esc_attr( wp_json_encode( $boot ) ); ?>"
